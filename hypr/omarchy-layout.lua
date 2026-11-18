@@ -420,6 +420,39 @@ if hl and hl.config then
   })
 end
 
+-- --------------------------------------------------------------------------- launch workspace
+-- A window belongs on the workspace its launch was asked for, not on whichever workspace the user has
+-- switched to by the time it maps. Press the Modrinth bind on ws4, jump to ws1 before the window shows
+-- up: the window still opens on ws4, the screen stays on ws1 and focus does not move.
+--
+-- Hyprland 0.56.2 has exactly that mechanism, and Omarchy turns it off (default/hypr/looknfeel.lua sets
+-- misc.initial_workspace_tracking = 0). Every exec through the compositor gets HL_INITIAL_WORKSPACE_TOKEN
+-- in its environment, naming the workspace that was active at exec time (Executor.cpp:146-166). When a
+-- window maps with that token in its environment, the token's workspace becomes the requested one with
+-- `silent` set (Window.cpp:2093-2114), which means no changeWorkspace (2325-2329), no focus (2440) and
+-- focus put back on the previously focused window (2499-2505). An explicit `workspace` window rule still
+-- wins over the token (2177-2185), so the profile rules below and the park rule keep their precedence.
+--
+-- Mode 2 (persistent), not 1 (one-shot): a one-shot token is consumed by the first window that maps and
+-- expires after misc:initial_workspace_token_timeout (10 s by default), so a second window or a slow
+-- starter would land wherever the user is by then. A persistent token lasts as long as the app's first
+-- window, follows that window when it is moved (Window.cpp:536-556) and is dropped when it closes
+-- (694-720), which covers apps that map several windows and apps that take a while to appear.
+--
+-- Exec-once commands get no token (Executor.cpp:149), so what Hyprland's own autostart starts - the
+-- shell, the bar - cannot pin its children to the login workspace.
+--
+-- Known limits: an app that maps a throwaway window first (a splash) and the real one after it closed
+-- loses the token with the splash; and a launch made by a process Hyprland did not exec - the Omarchy
+-- app menu runs its commands in the shell - has no token to carry.
+if hl and hl.config then
+  pcall(hl.config, {
+    misc = {
+      initial_workspace_tracking = 2,
+    },
+  })
+end
+
 -- Send every profile window to its workspace at map time, `silent` so focus and the visible workspace
 -- stay where the user is. A compositor rule has no timing to lose, unlike launch-and-move.
 --

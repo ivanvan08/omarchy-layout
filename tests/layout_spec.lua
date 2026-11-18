@@ -410,16 +410,27 @@ check("center: windows park before assembly", park_c ~= nil and park_c.workspace
 check("center: workspace rule waits disabled", normal_c ~= nil and normal_c.enabled == false)
 check("center: apply can reach both rule sets", #(omarchy_layout_rules.park["4"] or {}) == 3
   and #(omarchy_layout_rules.normal["4"] or {}) == 3)
-check("center: module sets master:mfact", configs[#configs] ~= nil and configs[#configs].master ~= nil
-  and configs[#configs].master.mfact == 0.5,
-  configs[#configs] and configs[#configs].master and tostring(configs[#configs].master.mfact) or "no mfact")
+local function config_with(key)
+  for i = #configs, 1, -1 do
+    if configs[i] and configs[i][key] ~= nil then
+      return configs[i]
+    end
+  end
+  return nil
+end
+local master_cfg = config_with("master")
+local misc_cfg = config_with("misc")
+check("center: module sets master:mfact", master_cfg ~= nil and master_cfg.master.mfact == 0.5,
+  master_cfg and tostring(master_cfg.master.mfact) or "no mfact")
 check("center: module sets slave_count_for_center_master = 0",
-  configs[#configs] ~= nil and configs[#configs].master ~= nil
-  and configs[#configs].master.slave_count_for_center_master == 0,
-  configs[#configs] and configs[#configs].master and tostring(configs[#configs].master.slave_count_for_center_master) or "no slave count")
+  master_cfg ~= nil and master_cfg.master.slave_count_for_center_master == 0,
+  master_cfg and tostring(master_cfg.master.slave_count_for_center_master) or "no slave count")
 check("center: module sets master:new_status = slave for drop-at-cursor dragging",
-  configs[#configs] ~= nil and configs[#configs].master ~= nil and configs[#configs].master.new_status == "slave",
-  configs[#configs] and configs[#configs].master and tostring(configs[#configs].master.new_status) or "no new_status")
+  master_cfg ~= nil and master_cfg.master.new_status == "slave",
+  master_cfg and tostring(master_cfg.master.new_status) or "no new_status")
+check("launch workspace: module sets misc:initial_workspace_tracking = 2",
+  misc_cfg ~= nil and misc_cfg.misc.initial_workspace_tracking == 2,
+  misc_cfg and tostring(misc_cfg.misc.initial_workspace_tracking) or "no initial_workspace_tracking")
 
 local handle_flag_4 = assert(io.open(flag_4, "w"))
 handle_flag_4:write("assembled\n")

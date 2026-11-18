@@ -143,10 +143,11 @@ Placement rules:
   profile works on a different monitor or scaling.
 - `scratchpad` entries are tracked by the address of the window this tool launched (state file
   `scratchpad.json`), not by class, because a terminal-running app shares its class with every other
-  terminal of the same emulator. Give an entry a class of its own and `"rule": true` (for herdr:
-  `uwsm-app -- ghostty --class=org.omarchy.herdr -e herdr`) and a window rule sends it to the scratchpad
+  terminal of the same emulator. Give a TUI entry a class of its own and `"rule": true` (for example
+  `uwsm-app -- ghostty --class=org.omarchy.mytui -e mytui`) and a window rule sends it to the scratchpad
   before it is ever shown; an `org.omarchy.*` class keeps Omarchy's `terminal` tag
-  (`default/hypr/apps/terminals.lua`).
+  (`default/hypr/apps/terminals.lua`). An app with a class of its own (the Herdr desktop app is
+  `herdr-app`) needs neither the wrapper nor the override.
 - Every regular leaf also gets a **window rule** at config load:
   `hl.window_rule({ match = { class = "^<class>$" }, workspace = "<N> silent" })`. The compositor then
   puts the window on its workspace the moment it maps, however late that is, and without moving
@@ -404,6 +405,23 @@ The escape from every caveat is the toggle itself: the second press restores the
 dragging is unlimited (dwindle, or whatever the workspace ran before).
 
 Known issue (upstream, not fixed here): Omarchy's own `omarchy-hyprland-workspace-layout-toggle` (bound to `SUPER + L`) names its state file after the workspace **id**, so toggling the layout while a special workspace is shown writes a poisonous `-<id>.lua` (e.g. `-98.lua`) that Hyprland resolves to workspace 1 on every config load. `omarchy-layout center` avoids this; `SUPER + L` on a special workspace does not.
+
+## Launch workspace
+
+A window opens on the workspace its launch was requested on, not on the workspace you have switched to by
+the time it appears. Press the Modrinth bind on ws4, jump to ws1 while it starts: the window still opens on
+ws4, the screen stays on ws1 and focus does not move.
+
+That is Hyprland's own tracking (`misc:initial_workspace_tracking`), which Omarchy ships off
+(`default/hypr/looknfeel.lua` sets `0`); the module turns it on in mode `2`, the persistent one, so a second
+window or a slow starter is covered too. The mechanism and its edge cases are described in full in the
+`launch workspace` section of `hypr/omarchy-layout.lua`. Two things are worth knowing from the outside:
+
+- an explicit `workspace` window rule still wins, which is why the profile rules and the park rule keep
+  their precedence: a profile window goes to its profile workspace whatever the token says;
+- a launch made by a process Hyprland did not exec carries no token, and an app that maps a splash first
+  loses its token when the splash closes. What is planned for per-app control and for the app menu is in
+  `LAUNCH-WORKSPACE-FOLLOWUPS.md`.
 
 ## Manual resizing
 
