@@ -998,5 +998,175 @@ class CenterOnNormalWorkspace(unittest.TestCase):
         self.assertEqual(os.listdir(self.layouts_dir), [], "a stale mode file must not survive a press")
 
 
+class LiveMode(unittest.TestCase):
+    """Only outputs that show workspaces of their own decide between tiling and scrolling."""
+
+    def setUp(self):
+        self.saved_env = os.environ.get("OMARCHY_LAYOUT_FAKE_MONITORS")
+        self.saved_json = cli.hyprctl_json
+
+    def tearDown(self):
+        cli.hyprctl_json = self.saved_json
+        if self.saved_env is None:
+            os.environ.pop("OMARCHY_LAYOUT_FAKE_MONITORS", None)
+        else:
+            os.environ["OMARCHY_LAYOUT_FAKE_MONITORS"] = self.saved_env
+
+    def mode_for(self, monitors):
+        os.environ["OMARCHY_LAYOUT_FAKE_MONITORS"] = monitors
+        return cli.live_mode(), cli.mode()
+
+    def test_fallback_is_not_an_external_monitor(self):
+        self.assertEqual(self.mode_for("eDP-1,FALLBACK"), ("internal", "internal"))
+
+    def test_a_headless_output_is_not_an_external_monitor(self):
+        self.assertEqual(self.mode_for("eDP-1,HEADLESS-2"), ("internal", "internal"))
+
+    def test_a_dock_is_external(self):
+        self.assertEqual(self.mode_for("eDP-1,DP-3"), ("external", "external"))
+        self.assertEqual(self.mode_for("DP-3"), ("external", "external"))
+
+    def test_with_only_fallback_the_monitors_cannot_tell(self):
+        self.assertEqual(self.mode_for("FALLBACK"), (None, "internal"))
+
+    def test_mirrors_and_disabled_monitors_from_hyprctl_do_not_count(self):
+        os.environ.pop("OMARCHY_LAYOUT_FAKE_MONITORS", None)
+        cli.hyprctl_json = lambda *args: [
+            {"name": "eDP-1", "disabled": False, "mirrorOf": "none"},
+            {"name": "DP-3", "disabled": False, "mirrorOf": "0"},
+            {"name": "HDMI-A-1", "disabled": True, "mirrorOf": "none"},
+            {"name": "FALLBACK", "disabled": False, "mirrorOf": "none"},
+        ]
+        self.assertEqual(cli.live_mode(), "internal")
+
+
+class ModeSync(unittest.TestCase):
+    """`mode-sync` brings the compiled profile, the live rules and the layout files to the live mode."""
+
+    PROFILE = {
+        "version": 1,
+        "workspaces": {
+            "4": {"app": "a", "class": "A", "exec": "a"},
+            "5": {"layout": "dwindle", "split": "columns", "children": [
+                {"app": "b", "class": "B", "exec": "b"}, {"app": "c", "class": "C", "exec": "c"},
+            ]},
+        },
+    }
+
+    def setUp(self):
+        import tempfile
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        self.layouts_dir = os.path.join(self.tmp.name, "workspace-layouts")
+        self.saved = (
+            cli.STATE_DIR, cli.WORKSPACE_LAYOUTS_DIR, cli.INSTANCE, cli.eval_lua, cli.load_profile,
+            cli.clients, cli.report_geometry,
+        )
+        self.saved_env = {
+            key: os.environ.get(key)
+            for key in ("OMARCHY_LAYOUT_FAKE_MONITORS", "OMARCHY_LAYOUT_PROFILE", "OMARCHY_LAYOUT_WORKSPACE_LAYOUTS_DIR")
+        }
+        self.saved_profile_path = cli.PROFILE_PATH
+        for key in ("OMARCHY_LAYOUT_PROFILE", "OMARCHY_LAYOUT_WORKSPACE_LAYOUTS_DIR"):
+            os.environ.pop(key, None)
+        cli.PROFILE_PATH = None
+        cli.STATE_DIR, cli.WORKSPACE_LAYOUTS_DIR, cli.INSTANCE = self.state_dir, self.layouts_dir, "test-session"
+        self.evals = []
+        cli.eval_lua = lambda lua: self.evals.append(lua) or True
+        cli.load_profile = lambda: json.loads(json.dumps(self.PROFILE))
+
+    def tearDown(self):
+        (
+            cli.STATE_DIR, cli.WORKSPACE_LAYOUTS_DIR, cli.INSTANCE, cli.eval_lua, cli.load_profile,
+            cli.clients, cli.report_geometry,
+        ) = self.saved
+        cli.PROFILE_PATH = self.saved_profile_path
+        for key, value in self.saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self.tmp.cleanup()
+
+    def compile_for(self, mode, monitors):
+        cli.write_compiled(cli.load_profile(), mode, dry_run=False)
+        cli.write_workspace_layouts(cli.load_profile(), mode, dry_run=False)
+        os.environ["OMARCHY_LAYOUT_FAKE_MONITORS"] = monitors
+
+    def layout_file(self, workspace):
+        with open(os.path.join(self.layouts_dir, f"{workspace}.lua")) as handle:
+            return handle.read()
+
+    def log(self):
+        path = os.path.join(self.state_dir, "log")
+        if not os.path.exists(path):
+            return ""
+        with open(path) as handle:
+            return handle.read()
+
+    def test_a_dock_after_a_panel_compile_switches_to_tiling(self):
+        self.compile_for("internal", "eDP-1,DP-3")
+        self.assertIn('layout = "scrolling"', self.layout_file("4"))
+
+        self.assertEqual(cli.main(["mode-sync", "--quiet"]), 0)
+
+        self.assertEqual(cli.compiled_mode(), "external")
+        self.assertEqual(self.evals, [
+            'hl.workspace_rule({ workspace = "4", layout = "lua:omarchy-layout" })',
+            'hl.workspace_rule({ workspace = "5", layout = "dwindle" })',
+        ])
+        self.assertIn('layout = "lua:omarchy-layout"', self.layout_file("4"))
+        self.assertNotIn("scrolling", self.layout_file("4"))
+        self.assertIn('layout = "dwindle"', self.layout_file("5"))
+        self.assertIn("mode-sync mode=external", self.log())
+
+    def test_unplugging_switches_back_to_scrolling(self):
+        self.compile_for("external", "eDP-1")
+        cli.main(["mode-sync", "--quiet"])
+        self.assertEqual(cli.compiled_mode(), "internal")
+        self.assertIn('layout = "scrolling"', self.layout_file("4"))
+        self.assertIn("mode-sync mode=internal", self.log())
+
+    def test_an_agreeing_mode_is_a_no_op(self):
+        self.compile_for("external", "eDP-1,DP-3")
+        before = {name: os.stat(os.path.join(self.layouts_dir, name)).st_mtime_ns for name in os.listdir(self.layouts_dir)}
+        compiled_before = os.stat(cli.compiled_file()).st_mtime_ns
+
+        self.assertEqual(cli.main(["mode-sync", "--quiet"]), 0)
+
+        self.assertEqual(self.evals, [])
+        self.assertEqual(os.stat(cli.compiled_file()).st_mtime_ns, compiled_before)
+        self.assertEqual(
+            {name: os.stat(os.path.join(self.layouts_dir, name)).st_mtime_ns for name in os.listdir(self.layouts_dir)},
+            before,
+        )
+        self.assertNotIn("mode-sync", self.log())
+
+    def test_only_fallback_left_changes_nothing(self):
+        self.compile_for("external", "FALLBACK")
+        cli.main(["mode-sync", "--quiet"])
+        self.assertEqual(self.evals, [])
+        self.assertEqual(cli.compiled_mode(), "external")
+
+    def test_apply_that_started_on_the_panel_syncs_when_the_dock_came_up_meanwhile(self):
+        import argparse
+
+        # apply compiled for the panel when it started; the dock was enabled while it ran.
+        self.compile_for("internal", "eDP-1,DP-3")
+        cli.clients = lambda: [
+            {"class": klass, "mapped": True, "address": f"0x{i}", "workspace": {"id": int(ws), "name": ws}}
+            for i, (klass, ws) in enumerate((("A", "4"), ("B", "5"), ("C", "5")))
+        ]
+        cli.report_geometry = lambda *args, **kwargs: 0
+        args = argparse.Namespace(verbose=False, quiet=True, timeout=1, settle=0, watch=0, watch_cap=0)
+
+        cli.apply_locked(args, cli.load_profile(), "internal", {"A", "B", "C"})
+
+        self.assertEqual(cli.compiled_mode(), "external")
+        self.assertIn('layout = "lua:omarchy-layout"', self.layout_file("4"))
+        self.assertIn("mode-sync mode=external", self.log())
+
+
 if __name__ == "__main__":
     unittest.main()

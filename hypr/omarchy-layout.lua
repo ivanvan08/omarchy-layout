@@ -6,8 +6,10 @@
 --
 -- The layout is registered as `lua:omarchy-layout` and enabled per workspace. Workspaces named by
 -- the profile get their rule here (at config load) and again from `omarchy-layout apply` (at runtime).
--- On the internal laptop panel the profile carries mode = "internal" and the workspaces use
--- Hyprland's built-in `scrolling` layout instead, with full-size windows.
+-- On the internal laptop panel alone the workspaces use Hyprland's built-in `scrolling` layout instead,
+-- with full-size windows. Which of the two applies is read from the live monitors, not from the mode
+-- the profile was compiled for, and a monitor change runs `omarchy-layout mode-sync` to bring the
+-- compiled profile and the persisted workspace-layout files along (section "mode follows the monitors").
 --
 -- Manual resizing: the compositor does not resize tiled windows for a custom layout, the provider
 -- does. `target.box` carries the current geometry, so a box that differs from the one this module
@@ -31,6 +33,46 @@ local function load_profile()
     return nil
   end
   return data
+end
+
+local function internal_output(name)
+  return name:match("^eDP%-") or name:match("^LVDS%-") or name:match("^DSI%-")
+end
+
+-- FALLBACK is the output Hyprland creates while no real monitor is enabled; headless outputs show
+-- nothing either. Neither says anything about whether the session is docked.
+local function placeholder_output(name)
+  return name == "FALLBACK" or name:match("^HEADLESS%-") ~= nil
+end
+
+-- "external" with any enabled non-internal output, "internal" with the laptop panel alone, nil while
+-- no real output is enabled (the first config load runs before any monitor exists). Mirrors are not
+-- outputs of their own. bin/layout's live_mode() decides the same way; the two must agree, or the
+-- monitor handlers below would keep asking for a sync that changes nothing.
+local function live_mode()
+  if not (hl and hl.get_monitors) then
+    return nil
+  end
+  local ok, monitors = pcall(hl.get_monitors)
+  if not ok or type(monitors) ~= "table" then
+    return nil
+  end
+  local seen = false
+  for _, monitor in ipairs(monitors) do
+    local name = tostring(monitor.name or "")
+    if monitor.enabled ~= false and not monitor.is_mirror and not placeholder_output(name) then
+      if not internal_output(name) then
+        return "external"
+      end
+      seen = true
+    end
+  end
+  return seen and "internal" or nil
+end
+
+-- The live mode, or the compiled one while the monitors cannot tell.
+local function effective_mode(profile)
+  return live_mode() or (profile or {}).mode
 end
 
 -- Diagnostics are off unless the file exists (`touch /tmp/omarchy-layout-debug.log`). Lua `print` from
@@ -258,7 +300,7 @@ end
 
 local function recalculate(ctx)
   local profile = load_profile()
-  if not profile or profile.mode == "internal" then
+  if not profile or effective_mode(profile) == "internal" then
     return
   end
 
@@ -365,8 +407,11 @@ pcall(hl.layout.register, LAYOUT_NAME, {
   end,
 })
 
--- Wire the workspaces named by the profile so that a config reload is enough after an apply.
+-- Wire the workspaces named by the profile so that a config reload is enough after an apply. The mode
+-- is the live one: a reload after a dock connect must not bring back the panel's scrolling layout just
+-- because the profile was last compiled on the panel.
 local profile = load_profile()
+local load_mode = effective_mode(profile)
 for workspace, node in pairs((profile or {}).workspaces or {}) do
   local layout = (node or {}).layout
   local opts = nil
@@ -374,7 +419,7 @@ for workspace, node in pairs((profile or {}).workspaces or {}) do
     layout = "master"
     opts = { orientation = "center" }
   elseif not layout then
-    layout = ((profile or {}).mode == "internal") and "scrolling" or LAYOUT_REF
+    layout = (load_mode == "internal") and "scrolling" or LAYOUT_REF
   end
   local spec = { workspace = tostring(workspace), layout = layout }
   if opts then
@@ -425,30 +470,37 @@ end
 -- switched to by the time it maps. Press the Modrinth bind on ws4, jump to ws1 before the window shows
 -- up: the window still opens on ws4, the screen stays on ws1 and focus does not move.
 --
--- Hyprland 0.56.2 has exactly that mechanism, and Omarchy turns it off (default/hypr/looknfeel.lua sets
+-- Hyprland has exactly that mechanism, and Omarchy turns it off (default/hypr/looknfeel.lua sets
 -- misc.initial_workspace_tracking = 0). Every exec through the compositor gets HL_INITIAL_WORKSPACE_TOKEN
--- in its environment, naming the workspace that was active at exec time (Executor.cpp:146-166). When a
--- window maps with that token in its environment, the token's workspace becomes the requested one with
--- `silent` set (Window.cpp:2093-2114), which means no changeWorkspace (2325-2329), no focus (2440) and
--- focus put back on the previously focused window (2499-2505). An explicit `workspace` window rule still
--- wins over the token (2177-2185), so the profile rules below and the park rule keep their precedence.
+-- in its environment, naming the workspace that was active at exec time (0.57.2 Executor.cpp:145-171).
+-- When a window maps with that token in its environment, the token's workspace becomes the requested
+-- one with `silent` set (Window.cpp:1194-1224): no workspace change, no focus, focus put back on the
+-- previously focused window (measured on 0.56.2). An explicit `workspace` window rule still wins over
+-- the token, so the profile rules below and the park rule keep their precedence.
 --
--- Mode 2 (persistent), not 1 (one-shot): a one-shot token is consumed by the first window that maps and
--- expires after misc:initial_workspace_token_timeout (10 s by default), so a second window or a slow
--- starter would land wherever the user is by then. A persistent token lasts as long as the app's first
--- window, follows that window when it is moved (Window.cpp:536-556) and is dropped when it closes
--- (694-720), which covers apps that map several windows and apps that take a while to appear.
+-- Mode 1 (one-shot), not 2 (persistent). On 0.57.2 a mode-2 token never expires (its lifetime is 1337
+-- months, Executor.cpp:165), its variable is inherited by every descendant of the launched process, and
+-- it names a workspace id that is re-synced only when its first window is moved (Window.cpp:426-448),
+-- never when Omarchy renumbers the workspace (`change_id` when a monitor goes and its workspaces join
+-- another monitor's block). Long-lived launchers kept it for the whole session - herdr-app, herdr-core
+-- and every shell they spawned were measured carrying one from login, when the laptop panel showed
+-- workspace 41 - so after the panel's workspaces were merged away every window started from those shells
+-- recreated workspace 41, on a monitor that SUPER+N cannot reach. A mode-1 token is removed by the first
+-- window that maps with it (Window.cpp:1212-1213) and expires after misc:initial_workspace_token_timeout
+-- (10 s by default, config/values/ConfigValues.cpp:596), so a stale id cannot outlive the launch.
 --
 -- Exec-once commands get no token (Executor.cpp:149), so what Hyprland's own autostart starts - the
 -- shell, the bar - cannot pin its children to the login workspace.
 --
--- Known limits: an app that maps a throwaway window first (a splash) and the real one after it closed
--- loses the token with the splash; and a launch made by a process Hyprland did not exec - the Omarchy
--- app menu runs its commands in the shell - has no token to carry.
+-- Known limits: the token covers one window. A second window of the same app, and an app that takes
+-- longer than the timeout to show its first one (or maps a throwaway splash first), open wherever the
+-- user is by then; profile windows are not affected, their `workspace` rule places them. A launch made
+-- by a process Hyprland did not exec - the Omarchy app menu runs its commands in the shell - has no
+-- token to carry.
 if hl and hl.config then
   pcall(hl.config, {
     misc = {
-      initial_workspace_tracking = 2,
+      initial_workspace_tracking = 1,
     },
   })
 end
@@ -508,7 +560,7 @@ omarchy_layout_rules = { park = {}, normal = {} }
 
 for workspace, node in pairs((profile or {}).workspaces or {}) do
   local ws = tostring(workspace)
-  local hidden = (node or {}).layout ~= nil and (profile or {}).mode ~= "internal" and not assembled(ws)
+  local hidden = (node or {}).layout ~= nil and load_mode ~= "internal" and not assembled(ws)
   omarchy_layout_rules.park[ws], omarchy_layout_rules.normal[ws] = {}, {}
   for _, leaf in ipairs(leaves_of(node or {}, {})) do
     if leaf.rule ~= false then
@@ -543,5 +595,50 @@ for _, entry in ipairs((profile or {}).scratchpad or {}) do
       no_initial_focus = HIDDEN.no_initial_focus,
       focus_on_activate = HIDDEN.focus_on_activate,
     })
+  end
+end
+
+-- --------------------------------------------------------------------------- mode follows the monitors
+-- Tiling or scrolling is decided by the monitors that are on now. `apply` compiles the mode it sees when
+-- it starts, and at login that is often before the dock's output is enabled: the session then came up
+-- docked with the panel's scrolling rules, persisted in Omarchy's workspace-layout files, which every
+-- config reload re-asserted. So every monitor change checks the live mode against the compiled one and,
+-- when they differ, runs `omarchy-layout mode-sync`, which rewrites the compiled profile, the live
+-- workspace rules and the workspace-layout files.
+--
+-- The check waits SYNC_DELAY_MS: Hyprland reports a removal from inside the monitor's teardown, and
+-- laptop-display-auto disables the panel a moment after the dock appears, so the monitor list settles
+-- only after the event. A config reload cancels every pending timer (ConfigManager.cpp:680), and the
+-- reload laptop-display-auto runs after a dock connect lands in that window, so a reload checks again.
+-- hyprland.start covers the monitors that were there before the handlers existed.
+--
+-- A reload starts a fresh Lua state with no handlers (ConfigManager.cpp:688-694), so registering them
+-- here on every load is how Omarchy's own modules do it (monitor-workspaces.lua). `hyprctl eval` runs
+-- in the same state, though, and the guard keeps a module re-run there from registering a second set.
+local SYNC_DELAY_MS = 1500
+
+if hl and hl.on and hl.timer and hl.exec_cmd and not omarchy_layout_watch then
+  omarchy_layout_watch = { pending = false }
+
+  local function check_mode()
+    omarchy_layout_watch.pending = false
+    local live = live_mode()
+    local compiled = (load_profile() or {}).mode
+    if live and compiled and live ~= compiled then
+      hl.exec_cmd("omarchy-layout mode-sync --quiet")
+    end
+  end
+
+  -- One pending check at a time: a dock connect reports several monitors within the delay.
+  local function schedule_check()
+    if omarchy_layout_watch.pending then
+      return
+    end
+    -- A timer that cannot be created must not leave the flag set, or no later change would be checked.
+    omarchy_layout_watch.pending = pcall(hl.timer, check_mode, { type = "oneshot", timeout = SYNC_DELAY_MS })
+  end
+
+  for _, event in ipairs({ "monitor.added", "monitor.removed", "config.reloaded", "hyprland.start" }) do
+    hl.on(event, schedule_check)
   end
 end

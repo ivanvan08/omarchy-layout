@@ -428,8 +428,8 @@ check("center: module sets slave_count_for_center_master = 0",
 check("center: module sets master:new_status = slave for drop-at-cursor dragging",
   master_cfg ~= nil and master_cfg.master.new_status == "slave",
   master_cfg and tostring(master_cfg.master.new_status) or "no new_status")
-check("launch workspace: module sets misc:initial_workspace_tracking = 2",
-  misc_cfg ~= nil and misc_cfg.misc.initial_workspace_tracking == 2,
+check("launch workspace: module sets misc:initial_workspace_tracking = 1 (one-shot)",
+  misc_cfg ~= nil and misc_cfg.misc.initial_workspace_tracking == 1,
   misc_cfg and tostring(misc_cfg.misc.initial_workspace_tracking) or "no initial_workspace_tracking")
 
 local handle_flag_4 = assert(io.open(flag_4, "w"))
@@ -459,6 +459,133 @@ check("internal: ws 1 falls back to scrolling", internal_layouts["1"] == "scroll
 check("internal: ws 2 falls back to scrolling", internal_layouts["2"] == "scrolling",
   tostring(internal_layouts["2"]))
 check("internal: no cells are placed", next((run({ "org.example.ChatA" }, 2))) == nil)
+
+--------------------------------------------------------------------------- live mode
+
+-- From here on the fake compositor reports monitors and records handlers, timers and commands. The
+-- mode the workspaces get comes from the enabled monitors; the compiled mode only fills in while the
+-- monitors cannot tell.
+local monitors = nil
+local handlers, timers, execs = {}, {}, {}
+hl.get_monitors = function()
+  return monitors
+end
+hl.on = function(event, fn)
+  handlers[event] = handlers[event] or {}
+  table.insert(handlers[event], fn)
+end
+hl.timer = function(fn, opts)
+  timers[#timers + 1] = { fn = fn, opts = opts }
+end
+hl.exec_cmd = function(cmd)
+  execs[#execs + 1] = cmd
+end
+
+local function mon(name, extra)
+  local m = { name = name, enabled = true, is_mirror = false }
+  for k, v in pairs(extra or {}) do
+    m[k] = v
+  end
+  return m
+end
+
+-- A fresh config load: a reload starts a new Lua state, so the handler guard starts empty too.
+local function load_live(text, list)
+  write_profile(text)
+  monitors = list
+  omarchy_layout_watch = nil
+  handlers, timers, execs = {}, {}, {}
+  load_module()
+  local layouts = {}
+  for _, rule in ipairs(rules) do
+    layouts[tostring(rule.workspace)] = rule.layout
+  end
+  return layouts
+end
+
+local live = load_live(fixture, { mon("eDP-1") })
+check("live: the panel alone overrides a compiled external", live["1"] == "scrolling", tostring(live["1"]))
+check("live: the panel alone places no cells", next((run({ "org.example.Browser" }, 1))) == nil)
+
+live = load_live(internal_fixture, { mon("eDP-1"), mon("DP-3") })
+check("live: a dock overrides a compiled internal", live["1"] == "lua:omarchy-layout", tostring(live["1"]))
+check("live: a dock places cells", run({ "org.example.Browser" }, 1)["org.example.Browser"] ~= nil)
+
+live = load_live(internal_fixture, { mon("eDP-1"), mon("FALLBACK") })
+check("live: FALLBACK is not an external monitor", live["1"] == "scrolling", tostring(live["1"]))
+live = load_live(internal_fixture, { mon("eDP-1"), mon("HEADLESS-2") })
+check("live: a headless output is not external", live["1"] == "scrolling", tostring(live["1"]))
+live = load_live(internal_fixture, { mon("eDP-1"), mon("DP-3", { is_mirror = true }) })
+check("live: a mirror is not an output of its own", live["1"] == "scrolling", tostring(live["1"]))
+live = load_live(internal_fixture, { mon("eDP-1"), mon("DP-3", { enabled = false }) })
+check("live: a disabled monitor does not count", live["1"] == "scrolling", tostring(live["1"]))
+
+live = load_live(fixture, { mon("FALLBACK") })
+check("live: with no real monitor the compiled mode holds", live["1"] == "lua:omarchy-layout", tostring(live["1"]))
+live = load_live(internal_fixture, {})
+check("live: before any monitor exists the compiled mode holds", live["1"] == "scrolling", tostring(live["1"]))
+
+load_live(parked_fixture, { mon("eDP-1") })
+by_name = {}
+for _, spec in ipairs(window_rules) do
+  by_name[spec.name or "?"] = spec
+end
+check("live: no park on the panel alone", by_name["omarchy-layout/park/org.example.A"] == nil
+  and by_name["omarchy-layout/org.example.A"].enabled ~= false)
+
+--------------------------------------------------------------------------- monitor handlers
+
+local function fire(event)
+  for _, fn in ipairs(handlers[event] or {}) do
+    fn(mon("DP-3"))
+  end
+end
+
+local function run_timers()
+  local pending = timers
+  timers = {}
+  for _, timer in ipairs(pending) do
+    timer.fn()
+  end
+end
+
+-- Compiled external, docked: a monitor event checks, finds nothing to do.
+load_live(fixture, { mon("eDP-1"), mon("DP-3") })
+check("handlers: monitor.added is watched", #(handlers["monitor.added"] or {}) == 1)
+check("handlers: monitor.removed is watched", #(handlers["monitor.removed"] or {}) == 1)
+check("handlers: a reload re-checks (it cancels timers)", #(handlers["config.reloaded"] or {}) == 1)
+dofile(module_path)
+check("handlers: a module re-run in the same state adds none", #(handlers["monitor.added"] or {}) == 1,
+  tostring(#(handlers["monitor.added"] or {})))
+
+fire("monitor.added")
+check("handlers: the check is deferred by a oneshot timer", #timers == 1 and timers[1].opts.type == "oneshot"
+  and timers[1].opts.timeout >= 1000, timers[1] and tostring(timers[1].opts.timeout) or "no timer")
+run_timers()
+check("handlers: no sync while the mode is unchanged", #execs == 0, table.concat(execs, "; "))
+
+-- The dock goes: two events within the delay, one check, one sync.
+monitors = { mon("eDP-1") }
+fire("monitor.removed")
+fire("monitor.removed")
+check("handlers: one pending check at a time", #timers == 1, tostring(#timers))
+run_timers()
+check("handlers: a mode change runs mode-sync", #execs == 1 and execs[1] == "omarchy-layout mode-sync --quiet",
+  table.concat(execs, "; "))
+
+-- Only FALLBACK left (everything off): the monitors cannot tell, nothing runs.
+execs = {}
+monitors = { mon("FALLBACK") }
+fire("monitor.removed")
+run_timers()
+check("handlers: no sync when no real monitor is on", #execs == 0, table.concat(execs, "; "))
+
+-- The compiled profile is re-read at check time: once mode-sync rewrote it, the next check is quiet.
+monitors = { mon("eDP-1") }
+write_profile(internal_fixture)
+fire("monitor.added")
+run_timers()
+check("handlers: a synced profile needs no further sync", #execs == 0, table.concat(execs, "; "))
 
 print(fails == 0 and "ALL PASS" or (fails .. " FAILURES"))
 os.exit(fails == 0 and 0 or 1)

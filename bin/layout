@@ -8,7 +8,8 @@ moves it to its workspace. Windows stay tiled: the layout divides the work area 
 profile describes.
 
 On the internal laptop panel (no external output enabled) the profile is applied as Hyprland's
-built-in `scrolling` layout instead, with full-size windows.
+built-in `scrolling` layout instead, with full-size windows. `mode-sync` switches between the two when
+the monitors change; the Hyprland module runs it from its monitor handlers.
 
 Everything that changes compositor state goes through `hyprctl eval` with an explicit
 `hl.dispatch(hl.dsp...)` call: under the Lua config parser `hyprctl dispatch <legacy-name>` is dead
@@ -42,6 +43,9 @@ LAYOUT_REF = "lua:" + LAYOUT_NAME
 SCROLLING = "scrolling"
 
 INTERNAL_RE = re.compile(r"^(eDP|LVDS|DSI)-")
+# Outputs that show nothing: Hyprland's FALLBACK, which it creates while no real monitor is enabled,
+# and headless outputs (`hyprctl output create headless`). Neither makes the session docked.
+PLACEHOLDER_RE = re.compile(r"^(FALLBACK$|HEADLESS-)")
 LAUNCH_TIMEOUT = float(os.environ.get("OMARCHY_LAYOUT_LAUNCH_TIMEOUT", "45"))
 GAP = 12
 BAR = 30
@@ -216,14 +220,32 @@ def validate_profile(profile: dict) -> None:
 # --------------------------------------------------------------------------- monitor mode
 
 def enabled_monitors() -> list[str]:
+    """Names of the enabled outputs that show workspaces of their own (mirrors excluded)."""
     fake = os.environ.get("OMARCHY_LAYOUT_FAKE_MONITORS")
     if fake is not None:
         return [name.strip() for name in fake.split(",") if name.strip()]
-    return [m["name"] for m in (hyprctl_json("monitors") or []) if not m.get("disabled")]
+    return [
+        m["name"]
+        for m in (hyprctl_json("monitors") or [])
+        if not m.get("disabled") and m.get("mirrorOf", "none") in ("none", "", None)
+    ]
+
+
+def live_mode() -> str | None:
+    """`external` with any non-internal real output enabled, `internal` with only the laptop panel,
+    None while no real output is enabled (only FALLBACK/headless), when there is nothing to decide by.
+
+    The Lua module computes the same from `hl.get_monitors()`; the two must agree, or its monitor
+    handlers would keep asking for a sync that changes nothing.
+    """
+    names = [name for name in enabled_monitors() if not PLACEHOLDER_RE.match(name)]
+    if not names:
+        return None
+    return "external" if any(not INTERNAL_RE.match(name) for name in names) else "internal"
 
 
 def mode() -> str:
-    return "external" if any(not INTERNAL_RE.match(name) for name in enabled_monitors()) else "internal"
+    return live_mode() or "internal"
 
 
 # --------------------------------------------------------------------------- profile compilation
@@ -266,6 +288,17 @@ def write_compiled(profile: dict, active_mode: str, dry_run: bool) -> bool:
         handle.write(text)
     os.replace(tmp, path)
     return True
+
+
+def compiled_mode() -> str | None:
+    """The mode the compiled profile was written for, None without a compiled profile."""
+    try:
+        with open(compiled_file()) as handle:
+            text = handle.read()
+    except OSError:
+        return None
+    match = re.search(r'^\s*\["mode"\] = "([a-z]+)"', text, re.MULTILINE)
+    return match.group(1) if match else None
 
 
 # --------------------------------------------------------------------------- expected geometry
@@ -1249,7 +1282,34 @@ def apply_locked(args, profile: dict, active_mode: str, live_classes: set[str]) 
         f"apply mode={active_mode} placed={len(placed)} absent={len(absent)} in {elapsed:.1f}s",
         args.verbose,
     )
+    # The mode was decided when the run started. At login that is often before the dock's output is
+    # enabled, so a run that started on the bare panel must not leave the docked session in scrolling.
+    sync_mode(profile, args.verbose)
     return 1 if absent else 0
+
+
+def sync_mode(profile: dict, verbose: bool) -> str | None:
+    """Bring the compiled profile, the live workspace rules and the persisted workspace-layout files
+    to the mode the monitors give now. Returns that mode, or None when nothing had to change: the
+    compiled mode already matches, or no real output is enabled to decide by."""
+    active_mode = live_mode()
+    if active_mode is None or compiled_mode() == active_mode:
+        return None
+    write_compiled(profile, active_mode, dry_run=False)
+    for workspace, node in (profile.get("workspaces") or {}).items():
+        eval_lua(workspace_rule_lua(str(workspace), node, active_mode))
+    write_workspace_layouts(profile, active_mode, dry_run=False)
+    log_line(f"mode-sync mode={active_mode}", verbose)
+    return active_mode
+
+
+def cmd_mode_sync(args) -> int:
+    """Run by the Hyprland module when a monitor comes or goes. No apply lock: it launches nothing and
+    finishes in a few hyprctl calls, and an apply that is running re-checks the mode when it ends."""
+    synced = sync_mode(load_profile(), verbose=False)
+    if not args.quiet:
+        print(f"mode-sync: switched to {synced}" if synced else f"mode-sync: already {compiled_mode()}")
+    return 0
 
 
 def workspace_layout_value(active_mode: str) -> str:
@@ -2162,6 +2222,10 @@ def main(argv=None) -> int:
     order_parser.add_argument("workspace", nargs="?", help="only this workspace")
     order_parser.add_argument("--check", action="store_true", help="report only, move nothing")
     order_parser.add_argument("--verbose", action="store_true")
+    mode_sync_parser = sub.add_parser(
+        "mode-sync", help="switch the profile workspaces between tiling and scrolling to match the live monitors"
+    )
+    mode_sync_parser.add_argument("--quiet", action="store_true")
 
     center_parser = sub.add_parser("center", help="toggle a centred master on the hovered or active window")
     center_parser.add_argument("--on", dest="mode", action="store_const", const="on", help="centre now (idempotent)")
@@ -2176,6 +2240,7 @@ def main(argv=None) -> int:
         "list": cmd_list,
         "order": cmd_order,
         "center": cmd_center,
+        "mode-sync": cmd_mode_sync,
     }[args.command]
     try:
         return handler(args)

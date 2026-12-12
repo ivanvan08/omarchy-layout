@@ -1,12 +1,19 @@
 # Launch workspace: follow-ups, not implemented yet
 
-Today the plugin turns on Hyprland's own launch tracking: `misc:initial_workspace_tracking = 2` in
-`hypr/omarchy-layout.lua` (section "launch workspace"). Every exec through the compositor carries
-`HL_INITIAL_WORKSPACE_TOKEN`, naming the workspace that was active at exec time, and the window that maps
-with that token opens on that workspace silently: the visible workspace does not change and focus goes
-back to the window that had it. An explicit `workspace` window rule still wins over the token, which is
-why the profile rules and the park rule keep their precedence. This file lists what was deliberately left
-out of that turn.
+Today the plugin turns on Hyprland's own launch tracking: `misc:initial_workspace_tracking = 1` (one-shot)
+in `hypr/omarchy-layout.lua` (section "launch workspace"). Every exec through the compositor carries
+`HL_INITIAL_WORKSPACE_TOKEN`, naming the workspace that was active at exec time, and the first window that
+maps with that token opens on that workspace silently: the visible workspace does not change and focus goes
+back to the window that had it. The token is used up by that window and expires after
+`misc:initial_workspace_token_timeout` (10 s by default). An explicit `workspace` window rule still wins
+over the token, which is why the profile rules and the park rule keep their precedence. This file lists
+what was deliberately left out of that turn.
+
+Mode 2 (persistent) was used first and dropped: on Hyprland 0.57.2 its token never expires, is inherited
+by every descendant of the launched process and keeps a workspace id that Omarchy's renumbering on a
+monitor change does not update, so long-lived launchers (herdr-app and the shells it spawned) kept
+recreating a workspace of the unplugged laptop panel. Per-app persistence, if wanted back, belongs in the
+options below, not in mode 2.
 
 ## 1. Per-app enable/disable, CLI level
 
@@ -60,8 +67,13 @@ user added themselves.
 
 ## Known limits of the current implementation
 
-- an app that maps a throwaway window first (a splash) and its real window after that one closed loses the
-  token with the splash; its real window then opens wherever the user is;
+- the token covers one window. A second window of the same app opens wherever the user is when it maps;
+- an app that starts slower than `misc:initial_workspace_token_timeout` (10 s by default) loses the token
+  before its first window maps, and that window opens wherever the user is by then;
+- an app that maps a throwaway window first (a splash) uses the token up on the splash; its real window
+  then opens wherever the user is;
 - a launch made by a process Hyprland did not exec has no token to carry. The Omarchy app menu runs its
   commands in the shell, and the shell is started as an exec-once (which gets no token), so menu launches
   keep the old behaviour until one of the options above gives that path a workspace explicitly.
+
+Profile windows are not affected by any of these: their `workspace` window rule places them.

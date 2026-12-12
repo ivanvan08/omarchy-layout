@@ -6,7 +6,8 @@ Windows stay tiled, never floated. The profile describes a tree per workspace: a
 `columns`/`rows` nodes split the work area. Hyprland hands each profiled workspace to a custom Lua
 layout, which places every window in the cell the tree gives it. On the internal laptop panel (no
 external output enabled) the profile switches those workspaces to Hyprland's built-in `scrolling`
-layout with full-size windows instead of pixel cells.
+layout with full-size windows instead of pixel cells. The choice follows the monitors that are on now:
+docking or undocking switches it without another `apply` (see "Tiling or scrolling").
 
 ## Parts
 
@@ -178,6 +179,7 @@ omarchy-layout order --check        # report only, move nothing
 omarchy-layout center               # toggle a centred master on the hovered or active window
 omarchy-layout center --on          # centre now (idempotent)
 omarchy-layout center --off         # restore the layout recorded by the last --on
+omarchy-layout mode-sync            # tiling or scrolling to match the monitors on now (run on monitor changes)
 ```
 
 `apply` does five things, and only the first one launches anything:
@@ -211,7 +213,7 @@ Environment overrides:
 | :--- | :--- |
 | `OMARCHY_LAYOUT_PROFILE` | profile file to read (default: `profiles/windows.json`, else `profiles/example.json`) |
 | `OMARCHY_LAYOUT_STATE` | state directory (default `~/.local/state/omarchy/layout`) |
-| `OMARCHY_LAYOUT_FAKE_MONITORS` | comma-separated monitor names, to test the internal-panel branch without unplugging anything |
+| `OMARCHY_LAYOUT_FAKE_MONITORS` | comma-separated monitor names, to test the internal-panel branch without unplugging anything (`FALLBACK` and `HEADLESS-*` count as no monitor, as live) |
 | `OMARCHY_LAYOUT_LAUNCH_TIMEOUT` | default for `--timeout` |
 | `OMARCHY_LAYOUT_WATCH` | default for `--watch` (seconds of quiet before the late-arrival watch stops) |
 | `OMARCHY_LAYOUT_WATCH_CAP` | default for `--watch-cap` (hard limit for that watch) |
@@ -244,6 +246,28 @@ When persisting, `apply` removes stale layout files carrying its header for work
 profile, and a file holding exactly the centred-mode rule with no header (what the version that persisted
 `omarchy-layout center` wrote); unrelated files, such as Omarchy's layout toggles or our own centre preset
 (the same rule plus the header), are left untouched.
+
+### Tiling or scrolling
+
+The mode is `external` (the profile's tiling) when any enabled output other than the laptop panel
+(`eDP-*`, `LVDS-*`, `DSI-*`) shows workspaces of its own, and `internal` (`scrolling`) with the panel
+alone. Hyprland's `FALLBACK` output, headless outputs, mirrors and disabled monitors do not count; with
+none of the rest enabled the monitors cannot tell, and the last compiled mode stays.
+
+`apply` decides the mode when it starts, and at login that is often before the dock's output is
+enabled; left alone, a docked session would come up in `scrolling`, and the persisted workspace-layout
+files would bring it back on every config reload. So the mode is kept in step with the monitors:
+
+- the Lua module reads the live monitors (`hl.get_monitors()`) for the workspace rules it registers at
+  config load, for the placement and for the park;
+- its handlers for `monitor.added`, `monitor.removed`, `config.reloaded` and `hyprland.start` check the
+  live mode against the compiled one 1.5 s after the event (a removal is reported mid-teardown, and
+  laptop-display-auto turns the panel off a moment after the dock appears), and run
+  `omarchy-layout mode-sync --quiet` when the two differ;
+- `mode-sync` rewrites the compiled profile, re-asserts the workspace rule of every profile workspace and
+  rewrites the workspace-layout files for the live mode, logging `mode-sync mode=<mode>`. It takes no
+  lock and is a no-op when the compiled mode already matches;
+- `apply` runs the same sync when it finishes, in case the monitors changed while it ran.
 
 ## Startup
 
@@ -413,15 +437,24 @@ the time it appears. Press the Modrinth bind on ws4, jump to ws1 while it starts
 ws4, the screen stays on ws1 and focus does not move.
 
 That is Hyprland's own tracking (`misc:initial_workspace_tracking`), which Omarchy ships off
-(`default/hypr/looknfeel.lua` sets `0`); the module turns it on in mode `2`, the persistent one, so a second
-window or a slow starter is covered too. The mechanism and its edge cases are described in full in the
-`launch workspace` section of `hypr/omarchy-layout.lua`. Two things are worth knowing from the outside:
+(`default/hypr/looknfeel.lua` sets `0`); the module turns it on in mode `1`, the one-shot one. The launch
+gets a token naming the workspace; the first window that maps with it opens there and uses it up, and an
+unused token expires after `misc:initial_workspace_token_timeout` (10 s by default).
+
+Mode `2`, the persistent one, is not usable on Hyprland 0.57.2: its token never expires, every process
+the launched app starts inherits it, and it keeps naming the workspace id it was created for even after
+Omarchy renumbers that workspace (which it does when a monitor is unplugged and its workspaces join
+another monitor's block). Long-lived launchers such as a terminal multiplexer then kept opening windows
+on a workspace of the unplugged laptop panel, reachable only by `SUPER + TAB`. The mechanism and its
+evidence are described in full in the `launch workspace` section of `hypr/omarchy-layout.lua`. Worth
+knowing from the outside:
 
 - an explicit `workspace` window rule still wins, which is why the profile rules and the park rule keep
   their precedence: a profile window goes to its profile workspace whatever the token says;
-- a launch made by a process Hyprland did not exec carries no token, and an app that maps a splash first
-  loses its token when the splash closes. What is planned for per-app control and for the app menu is in
-  `LAUNCH-WORKSPACE-FOLLOWUPS.md`.
+- the token covers one window: a second window of the same app, an app that maps a splash first, and an
+  app that needs longer than the timeout to show anything open wherever you are by then;
+- a launch made by a process Hyprland did not exec carries no token. What is planned for per-app control
+  and for the app menu is in `LAUNCH-WORKSPACE-FOLLOWUPS.md`.
 
 ## Manual resizing
 
@@ -549,12 +582,18 @@ The test writes a fixture profile into that scratch directory, fakes `ctx.area`,
 disjoint and inside the work area, the gaps between adjacent cells are exact, a missing app keeps its
 cell without shifting the others, a window outside the profile is placed to the right of the profile
 block without overlapping, an empty workspace is a no-op, a rule is registered per profile workspace,
-and in internal mode the workspaces fall back to `scrolling` with no cells placed.
+and in internal mode the workspaces fall back to `scrolling` with no cells placed. With fake monitors
+it checks that the live monitors decide the mode (`FALLBACK`, headless outputs, mirrors and disabled
+monitors do not count; with none of the rest the compiled mode holds), and that the monitor handlers
+run `mode-sync` once, after a delay, and only when the live mode differs from the compiled one.
 
 The comparison of a built-in-layout workspace with its profile tree has its own hermetic test: the
 wrong-tree geometry measured live (it reads in profile order and still needs a rebuild), the right tree,
 right cells with wrong windows, a missing and an extra window, the insertion plan and its simulated
-cells, which split shapes dwindle can build, and the swap planning over every permutation of four.
+cells, which split shapes dwindle can build, and the swap planning over every permutation of four. The
+same suite covers the live-mode decision and `mode-sync`: a switch rewrites the compiled profile, the
+rules and the layout files, an agreeing mode writes nothing, and an `apply` that started on the panel
+syncs when the dock came up during the run.
 
 ```sh
 python3 -m unittest tests/test_order.py
