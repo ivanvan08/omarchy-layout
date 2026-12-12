@@ -266,7 +266,17 @@ class Parking(unittest.TestCase):
         managed = {key: value for key, value in CHAT_WALL.items() if key != "layout"}
         self.assertFalse(cli.parking("2", managed, "external"))
 
+    def test_nothing_parks_once_this_sessions_first_apply_has_ended(self):
+        open(cli.applied_flag(), "w").close()
+        self.assertFalse(cli.parking("2", CHAT_WALL, "external"))
 
+    def test_apply_drops_the_applied_flag_of_another_session_only(self):
+        other = os.path.join(cli.STATE_DIR, "applied-session-b")
+        for path in (other, cli.applied_flag()):
+            open(path, "w").close()
+        cli.prune_other_session_state()
+        self.assertFalse(os.path.exists(other))
+        self.assertTrue(os.path.exists(cli.applied_flag()))
 
 
 class PlanSwaps(unittest.TestCase):
@@ -1166,6 +1176,87 @@ class ModeSync(unittest.TestCase):
         self.assertEqual(cli.compiled_mode(), "external")
         self.assertIn('layout = "lua:omarchy-layout"', self.layout_file("4"))
         self.assertIn("mode-sync mode=external", self.log())
+
+    def stub_session(self, placement):
+        """Fake clients from (class, workspace) pairs, a fake mover, and no geometry report."""
+        saved = (cli.clients, cli.move_window, cli.reconcile_arrivals)
+        self.addCleanup(lambda: setattr(cli, "clients", saved[0]))
+        self.addCleanup(lambda: setattr(cli, "move_window", saved[1]))
+        self.addCleanup(lambda: setattr(cli, "reconcile_arrivals", saved[2]))
+        self.placement = list(placement)
+        self.moves = []
+
+        def clients():
+            return [
+                {"class": klass, "mapped": True, "address": f"0x{i}", "workspace": {"id": -98 if ws.startswith("special:") else int(ws), "name": ws}}
+                for i, (klass, ws) in enumerate(self.placement)
+            ]
+
+        def move_window(selector, workspace, timeout=30.0):
+            self.moves.append((selector, workspace))
+            index = int(selector.split("0x")[1])
+            self.placement[index] = (self.placement[index][0], workspace)
+            return True
+
+        cli.clients, cli.move_window = clients, move_window
+        cli.report_geometry = lambda *args, **kwargs: 0
+
+    def test_a_panel_apply_then_a_dock_leaves_no_park(self):
+        import argparse
+
+        node = self.PROFILE["workspaces"]["5"]
+        self.compile_for("internal", "eDP-1")
+        self.stub_session((("A", "4"), ("B", "5"), ("C", "5")))
+        args = argparse.Namespace(verbose=False, quiet=True, timeout=1, settle=0, watch=0, watch_cap=0)
+
+        cli.apply_locked(args, cli.load_profile(), "internal", {"A", "B", "C"})
+
+        self.assertTrue(os.path.exists(cli.assembled_flag("5")))
+        self.assertTrue(os.path.exists(cli.applied_flag()))
+        self.assertFalse(os.path.exists(cli.assembled_flag("4")))
+        self.assertIn("ws 5: rules switched from the park to the workspace", self.log())
+
+        # The dock comes up; a park rule from a load before the apply ended has parked C meanwhile.
+        os.environ["OMARCHY_LAYOUT_FAKE_MONITORS"] = "eDP-1,DP-3"
+        self.placement[2] = ("C", cli.PARK)
+        self.evals.clear()
+
+        self.assertEqual(cli.main(["mode-sync", "--quiet"]), 0)
+
+        self.assertEqual(cli.compiled_mode(), "external")
+        self.assertFalse(cli.parking("5", node, "external"))
+        self.assertTrue(any('r.park["5"]' in lua and "set_enabled(false)" in lua for lua in self.evals))
+        self.assertEqual(self.moves, [("address:0x2", "5")])
+        self.assertIn("ws 5: C moved out of the park", self.log())
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "apply.lock")))
+
+    def test_a_dock_login_still_parks_until_the_workspace_is_assembled(self):
+        import argparse
+
+        node = self.PROFILE["workspaces"]["5"]
+        self.compile_for("external", "eDP-1,DP-3")
+        self.stub_session((("A", "4"), ("B", cli.PARK), ("C", cli.PARK)))
+        seen = []
+
+        def reconcile(profile, wanted, launched, watch, cap, log, verbose):
+            # What the run leaves for the assembly: the park still on, its windows still in it.
+            seen.append((cli.parking("5", node, "external"), list(self.moves)))
+            cli.release_park("5", node, verbose)  # how assemble_workspace ends
+            return 0, 0
+
+        cli.reconcile_arrivals = reconcile
+        args = argparse.Namespace(verbose=False, quiet=True, timeout=1, settle=0, watch=0, watch_cap=0)
+
+        self.assertTrue(cli.parking("5", node, "external"))
+        cli.apply_locked(args, cli.load_profile(), "external", {"A", "B", "C"})
+
+        # Parked for the whole run, even with --watch 0, until the assembly moved the windows in.
+        self.assertEqual(seen, [(True, [])])
+        self.assertEqual(sorted(self.moves), [("address:0x1", "5"), ("address:0x2", "5")])
+        self.assertTrue(os.path.exists(cli.assembled_flag("5")))
+        self.assertTrue(os.path.exists(cli.applied_flag()))
+        self.assertFalse(cli.parking("5", node, "external"))
+        self.assertEqual(self.log().count("ws 5: rules switched from the park"), 1)
 
 
 if __name__ == "__main__":

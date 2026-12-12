@@ -513,7 +513,9 @@ end
 -- special workspace, and apply moves them in in the order the layout needs. dwindle builds its tree
 -- from arrival order, and apps arrive whenever they are ready (Discord after its updater window), so
 -- placing them directly would leave the tree to chance. apply then switches the rules over and leaves a
--- per-session flag, so a config reload does not hide windows again.
+-- per-session flag, so a config reload does not hide windows again. The park is for the login's assembly
+-- only: once this session's first apply has ended, in whatever mode, it leaves `applied-<session>`, and
+-- no later load parks anything (a dock that comes up after a panel-mode login must not hide later apps).
 --
 -- Scratchpad entries get a rule only with "rule": true, for a class of their own: a shared terminal
 -- class would drag every terminal into the scratchpad. A leaf can opt out with "rule": false.
@@ -549,6 +551,15 @@ local function assembled(workspace)
   return false
 end
 
+local function session_applied()
+  local handle = io.open(string.format("%s/applied-%s", STATE_DIR, SESSION), "r")
+  if handle then
+    handle:close()
+    return true
+  end
+  return false
+end
+
 local function add_rule(spec)
   local ok, rule = pcall(hl.window_rule, spec)
   return ok and rule or nil
@@ -558,9 +569,10 @@ end
 -- an assembled workspace from park to normal without a config reload.
 omarchy_layout_rules = { park = {}, normal = {} }
 
+local applied = session_applied()
 for workspace, node in pairs((profile or {}).workspaces or {}) do
   local ws = tostring(workspace)
-  local hidden = (node or {}).layout ~= nil and load_mode ~= "internal" and not assembled(ws)
+  local hidden = (node or {}).layout ~= nil and load_mode ~= "internal" and not applied and not assembled(ws)
   omarchy_layout_rules.park[ws], omarchy_layout_rules.normal[ws] = {}, {}
   for _, leaf in ipairs(leaves_of(node or {}, {})) do
     if leaf.rule ~= false then

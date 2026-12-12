@@ -220,8 +220,9 @@ Environment overrides:
 | `OMARCHY_LAYOUT_PARK_CAP` | how long a parked workspace waits for its slowest window, seconds (default 300) |
 
 State lives in `~/.local/state/omarchy/layout/`: `profile.lua` (compiled from the profile JSON),
-`scratchpad.json`, `assembled-<session>-<workspace>` (see "Assembly out of sight"), `last-apply` (ISO
-timestamp written by every run, including the automatic one) and `log` (one line per run).
+`scratchpad.json`, `assembled-<session>-<workspace>` and `applied-<session>` (see "Assembly out of
+sight"), `last-apply` (ISO timestamp written by every run, including the automatic one) and `log` (one
+line per run).
 
 ## How it is wired to Hyprland
 
@@ -543,6 +544,14 @@ reload in the same session keeps the normal rules and later windows of those app
 as usual. A slow app does not hold the workspace hidden forever: after `OMARCHY_LAYOUT_PARK_CAP` seconds
 (default 300) whatever has arrived is moved in, and a run that ends for any reason moves parked windows
 in before it exits. `omarchy-layout order` does the same at once.
+
+The park is for the login's assembly only. When this session's first `apply` ends, whatever the mode it
+ran in (on the bare panel it parks nothing), it switches every built-in-layout workspace that is still
+unflagged to its normal rules, moves anything parked in, writes the missing `assembled-*` flags and
+`applied-<HYPRLAND_INSTANCE_SIGNATURE>`; with that flag no later config load parks a window, so a dock
+that comes up after a panel-mode login does not hide the apps you start later. `mode-sync` does not park
+either: once the first `apply` has finished, it switches a park rule still live in the compositor to the
+workspace and moves parked windows in, unless an `apply` holds the lock.
 
 `omarchy-layout order` runs the same check once, on demand, and prints `ok`, `swapped`, `rebuilt`,
 `assembled`, `flushed`, `incomplete`, `foreign`, `unsupported` or `failed` per workspace. It never

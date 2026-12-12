@@ -362,6 +362,24 @@ check("assembled: the workspace rule is live", by_name["omarchy-layout/org.examp
   and by_name["omarchy-layout/org.example.A"].workspace == "3 silent")
 os.remove(flag)
 
+-- The park is for the login's assembly only: once this session's first apply has ended (it ran on the
+-- bare panel, say, and assembled nothing), a load in external mode must not park, flag or no flag.
+local applied_flag = string.format("%s/applied-%s", state_dir, session)
+local handle_applied = assert(io.open(applied_flag, "w"))
+handle_applied:write("applied\n")
+handle_applied:close()
+load_module()
+by_name = {}
+for _, spec in ipairs(window_rules) do
+  by_name[spec.name or "?"] = spec
+end
+check("applied: a load after the first apply registers no park rule",
+  by_name["omarchy-layout/park/org.example.A"] == nil and #(omarchy_layout_rules.park["3"] or {}) == 0)
+check("applied: the workspace rule is live without an assembled flag", by_name["omarchy-layout/org.example.A"] ~= nil
+  and by_name["omarchy-layout/org.example.A"].enabled ~= false
+  and by_name["omarchy-layout/org.example.A"].workspace == "3 silent")
+os.remove(applied_flag)
+
 --------------------------------------------------------------------------- center preset
 
 local center_fixture = [[

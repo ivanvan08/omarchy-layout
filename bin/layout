@@ -844,13 +844,23 @@ def assembled_flag(workspace: str) -> str:
     return os.path.join(STATE_DIR, f"assembled-{INSTANCE}-{workspace}")
 
 
+def applied_flag() -> str:
+    """Left when this session's first apply has finished: from then on no config load parks a window."""
+    return os.path.join(STATE_DIR, f"applied-{INSTANCE}")
+
+
 def parking(workspace: str, node: dict, active_mode: str) -> bool:
     """Whether this session's window rules still send the workspace's windows to the park.
 
     Mirrors the module: a built-in-layout workspace, an external monitor, no assembled flag for this
-    Hyprland instance.
+    Hyprland instance, and this session's first apply still running or yet to run.
     """
-    return bool(node.get("layout")) and active_mode != "internal" and not os.path.exists(assembled_flag(workspace))
+    return (
+        bool(node.get("layout"))
+        and active_mode != "internal"
+        and not os.path.exists(assembled_flag(workspace))
+        and not os.path.exists(applied_flag())
+    )
 
 
 def finish_assembly(workspace: str, verbose: bool) -> None:
@@ -863,10 +873,39 @@ def finish_assembly(workspace: str, verbose: bool) -> None:
         f'for _, x in ipairs(r.park["{ws}"] or {{}}) do x:set_enabled(false) end '
         f'for _, x in ipairs(r.normal["{ws}"] or {{}}) do x:set_enabled(true) end'
     )
+    flag = assembled_flag(workspace)
+    first = not os.path.exists(flag)
     os.makedirs(STATE_DIR, exist_ok=True)
-    with open(assembled_flag(workspace), "w") as handle:
+    with open(flag, "w") as handle:
         handle.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
-    log_line(f"ws {workspace}: rules switched from the park to the workspace", verbose)
+    if first:
+        log_line(f"ws {workspace}: rules switched from the park to the workspace", verbose)
+
+
+def release_park(workspace: str, node: dict, verbose: bool) -> None:
+    """Stop parking the workspace for the rest of the session: its rules point at the workspace first, so
+    nothing that maps meanwhile is parked, then whatever its rules parked is moved in."""
+    finish_assembly(workspace, verbose)
+    classes = {leaf["class"] for leaf in leaves(node)}
+    for client in clients():
+        if client.get("class") in classes and on_workspace(client, PARK):
+            move_window("address:" + norm_address(str(client["address"])), workspace, timeout=5)
+            log_line(f"ws {workspace}: {client.get('class')} moved out of the park", verbose)
+
+
+def end_parking(profile: dict, verbose: bool) -> None:
+    """Close the park for the rest of the session once its first apply has finished, whatever the mode.
+
+    The park only exists to assemble the login's windows. An apply that ran on the bare panel parks
+    nothing, and without this a config reload after the dock came up (a mode-sync, a profile edit) found
+    no flag and parked every later window of the workspace for good.
+    """
+    for workspace, node in unmanaged_workspaces(profile).items():
+        if not os.path.exists(assembled_flag(workspace)):
+            release_park(workspace, node, verbose)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(applied_flag(), "w") as handle:
+        handle.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
 
 
 def profile_windows(workspace: str, node: dict) -> dict[str, dict]:
@@ -922,11 +961,7 @@ def assemble_workspace(workspace: str, node: dict, area: tuple[int, int, int, in
         log_line(f"assemble ws {workspace}: {state}" + (f" ({detail})" if detail else ""), verbose)
         return state
     finally:
-        classes = {leaf["class"] for leaf in leaves(node)}
-        for client in clients():
-            if client.get("class") in classes and on_workspace(client, PARK):
-                move_window("address:" + norm_address(str(client["address"])), workspace, timeout=5)
-        finish_assembly(workspace, verbose)
+        release_park(workspace, node, verbose)
 
 
 def arrange_workspace(workspace: str, node: dict, area: tuple[int, int, int, int], verbose: bool) -> str:
@@ -1119,21 +1154,35 @@ def cmd_apply(args) -> int:
 def prune_other_session_state() -> None:
     """Drop this tool's per-session state left by earlier Hyprland sessions.
 
-    `assembled-<session>-<workspace>` flags and `center-<session>-<file_key>.json` toggle snapshots
-    describe a compositor that is gone: the windows they refer to no longer exist, so keeping them
-    would make the next press of the toggle believe the workspace is still centred.
+    `assembled-<session>-<workspace>` and `applied-<session>` flags and `center-<session>-<file_key>.json`
+    toggle snapshots describe a compositor that is gone: the windows they refer to no longer exist, so
+    keeping them would make the next press of the toggle believe the workspace is still centred.
     """
     for stale in os.listdir(STATE_DIR) if os.path.isdir(STATE_DIR) else []:
-        for prefix in ("assembled-", "center-"):
-            if stale.startswith(prefix) and not stale.startswith(f"{prefix}{INSTANCE}-"):
-                try:
-                    os.unlink(os.path.join(STATE_DIR, stale))
-                except OSError:
-                    pass
+        for prefix in ("assembled-", "applied-", "center-"):
+            if stale.startswith(prefix):
+                own = stale == f"{prefix}{INSTANCE}" or stale.startswith(f"{prefix}{INSTANCE}-")
+                if not own:
+                    try:
+                        os.unlink(os.path.join(STATE_DIR, stale))
+                    except OSError:
+                        pass
                 break
 
 
 def apply_locked(args, profile: dict, active_mode: str, live_classes: set[str]) -> int:
+    try:
+        return place_windows(args, profile, active_mode, live_classes)
+    finally:
+        # Before the mode check: a mode-sync rewrites the compiled profile and so reloads the config,
+        # which must find this session's park closed.
+        end_parking(profile, args.verbose)
+        # The mode was decided when the run started. At login that is often before the dock's output is
+        # enabled, so a run that started on the bare panel must not leave the docked session in scrolling.
+        sync_mode(profile, args.verbose)
+
+
+def place_windows(args, profile: dict, active_mode: str, live_classes: set[str]) -> int:
     started = time.monotonic()
     prune_other_session_state()
     wanted: dict[str, dict] = {}
@@ -1282,9 +1331,6 @@ def apply_locked(args, profile: dict, active_mode: str, live_classes: set[str]) 
         f"apply mode={active_mode} placed={len(placed)} absent={len(absent)} in {elapsed:.1f}s",
         args.verbose,
     )
-    # The mode was decided when the run started. At login that is often before the dock's output is
-    # enabled, so a run that started on the bare panel must not leave the docked session in scrolling.
-    sync_mode(profile, args.verbose)
     return 1 if absent else 0
 
 
@@ -1304,9 +1350,22 @@ def sync_mode(profile: dict, verbose: bool) -> str | None:
 
 
 def cmd_mode_sync(args) -> int:
-    """Run by the Hyprland module when a monitor comes or goes. No apply lock: it launches nothing and
-    finishes in a few hyprctl calls, and an apply that is running re-checks the mode when it ends."""
-    synced = sync_mode(load_profile(), verbose=False)
+    """Run by the Hyprland module when a monitor comes or goes. It launches nothing and finishes in a few
+    hyprctl calls, and an apply that is running re-checks the mode when it ends.
+
+    Once this session's first apply has finished, a park rule still live in the compositor (a Lua state
+    loaded before that apply closed the park) is switched to the workspace and its windows moved in, as
+    apply does. That part waits for the apply lock: a running apply closes the park itself when it ends,
+    and a rebuild in progress uses the park on purpose.
+    """
+    profile = load_profile()
+    synced = sync_mode(profile, verbose=False)
+    if os.path.exists(applied_flag()) and acquire_lock():
+        try:
+            for workspace, node in unmanaged_workspaces(profile).items():
+                release_park(workspace, node, verbose=False)
+        finally:
+            release_lock()
     if not args.quiet:
         print(f"mode-sync: switched to {synced}" if synced else f"mode-sync: already {compiled_mode()}")
     return 0
